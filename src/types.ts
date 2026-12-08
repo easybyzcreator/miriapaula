@@ -57,6 +57,10 @@ export interface Product {
   customFillings?: string; // Comma separated list of fillings
   nutritionalInfo?: NutritionalInfo;
   minQuantity?: number; // Quantidade mínima para pedido
+  unitPricingEnabled?: boolean; // Venda por unidade com pedido mínimo (+1 unidade)
+  minQuantityPrice?: number; // Valor para a quantidade mínima
+  extraUnitPrice?: number; // Valor de cada unidade adicional (+1)
+  quickQuantities?: number[]; // Atalhos rápidos de quantidade (ex: [10, 20, 50, 100])
 }
 
 export interface CartItem {

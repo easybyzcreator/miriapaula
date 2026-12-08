@@ -8,6 +8,12 @@ import { cn } from '../lib/utils';
 import { toast } from 'sonner';
 import { COUNTRY_OPTIONS, formatPhoneByCountry, getCleanWhatsAppPhone, getCurrencySymbol } from '../utils/countryUtils';
 import { geocodeAddress, calculateDistanceKm, calculateDeliveryFee, fetchViaCep, fetchPostalCode, DeliveryCalculation } from '../utils/deliveryUtils';
+import {
+  isUnitPricedProduct,
+  getExtraUnitPrice,
+  calculateUnitPricingTotal,
+  calculateCartItemTotal
+} from '../utils/productPricing';
 
 const translations = {
   pt: {
@@ -744,12 +750,7 @@ export default function Menu({
 
   const addToCart = (product: Product, customQty: number = 1) => {
     const minQ = product.minQuantity && product.minQuantity > 1 ? product.minQuantity : 1;
-    const effectiveQty = Math.max(customQty, minQ);
-    if (customQty < minQ) {
-      toast.info(settings.language === 'en'
-        ? `The minimum order quantity for "${product.title}" is ${minQ} units.`
-        : `A quantidade mínima para "${product.title}" é de ${minQ} unidades.`);
-    }
+    const effectiveNewQty = Math.max(customQty, minQ);
 
     const hasSizesOpt = !!(product.sizes && product.sizes.length > 0);
     const hasExclusionsOpt = !!(product.isMeal && product.ingredients && product.ingredients.split(',').map(i => i.trim()).filter(Boolean).length > 0);
@@ -765,9 +766,9 @@ export default function Menu({
       setCart(prev => {
         const existing = prev.find(item => item.productId === product.id && !item.mealOptions && item.selectedSize?.id === selectedSize.id);
         if (existing) {
-          return prev.map(item => item === existing ? { ...item, quantity: item.quantity + effectiveQty } : item);
+          return prev.map(item => item === existing ? { ...item, quantity: item.quantity + customQty } : item);
         }
-        return [...prev, { id: Math.random().toString(36).substr(2, 9), productId: product.id, quantity: effectiveQty, selectedSize: selectedSize }];
+        return [...prev, { id: Math.random().toString(36).substr(2, 9), productId: product.id, quantity: effectiveNewQty, selectedSize: selectedSize }];
       });
       return;
     }
@@ -808,12 +809,19 @@ export default function Menu({
       return;
     }
 
+    const alreadyInCart = cart.some(item => item.productId === product.id && !item.mealOptions && !item.selectedSize);
+    if (!alreadyInCart && customQty < minQ) {
+      toast.info(settings.language === 'en'
+        ? `The minimum order quantity for "${product.title}" is ${minQ} units.`
+        : `A quantidade mínima para "${product.title}" é de ${minQ} unidades.`);
+    }
+
     setCart(prev => {
       const existing = prev.find(item => item.productId === product.id && !item.mealOptions && !item.selectedSize);
       if (existing) {
-        return prev.map(item => item === existing ? { ...item, quantity: item.quantity + effectiveQty } : item);
+        return prev.map(item => item === existing ? { ...item, quantity: item.quantity + customQty } : item);
       }
-      return [...prev, { id: Math.random().toString(36).substr(2, 9), productId: product.id, quantity: effectiveQty }];
+      return [...prev, { id: Math.random().toString(36).substr(2, 9), productId: product.id, quantity: effectiveNewQty }];
     });
   };
 
@@ -1115,6 +1123,9 @@ export default function Menu({
       sides: selectedSides
     } : undefined;
 
+    const minQ = product.minQuantity && product.minQuantity > 1 ? product.minQuantity : 1;
+    const safeQty = Math.max(minQ, customItemQuantity);
+
     setCart(prev => {
       const existing = prev.find(item => 
         item.productId === product.id && 
@@ -1126,7 +1137,7 @@ export default function Menu({
       );
 
       if (existing) {
-        return prev.map(item => item.id === existing.id ? { ...item, quantity: item.quantity + customItemQuantity } : item);
+        return prev.map(item => item.id === existing.id ? { ...item, quantity: item.quantity + safeQty } : item);
       }
 
       return [
@@ -1134,7 +1145,7 @@ export default function Menu({
         { 
           id: Math.random().toString(36).substr(2, 9), 
           productId: product.id, 
-          quantity: customItemQuantity,
+          quantity: safeQty,
           mealOptions: newMealOptions,
           selectedSize: selectedSize || undefined
         }
@@ -1167,12 +1178,7 @@ export default function Menu({
   const cartItemsCount = cart.reduce((total, item) => total + item.quantity, 0);
   const cartTotal = cart.reduce((total, item) => {
     const product = products.find(p => p.id === item.productId);
-    const basePrice = item.selectedSize ? item.selectedSize.price : ((product?.price && product.price > 0) ? product.price : (product?.oldPrice || 0));
-    let itemPrice = basePrice;
-    if (item.mealOptions?.sides) {
-      itemPrice += item.mealOptions.sides.reduce((sum, s) => sum + s.price, 0);
-    }
-    return total + itemPrice * item.quantity;
+    return total + calculateCartItemTotal(item, product);
   }, 0);
 
   const checkMarmitifyLimit = () => {
@@ -1281,11 +1287,8 @@ export default function Menu({
       
       const orderItems = cart.map(item => {
         const product = products.find(p => p.id === item.productId)!;
-        const basePrice = item.selectedSize ? item.selectedSize.price : ((product.price && product.price > 0) ? product.price : (product.oldPrice || 0));
-        let itemPrice = basePrice;
-        if (item.mealOptions?.sides) {
-          itemPrice += item.mealOptions.sides.reduce((sum, s) => sum + s.price, 0);
-        }
+        const lineTotal = calculateCartItemTotal(item, product);
+        const itemPrice = item.quantity > 0 ? lineTotal / item.quantity : lineTotal;
 
         const cleanedMealOptions = item.mealOptions ? {
           removals: item.mealOptions.removals || [],
@@ -2026,6 +2029,22 @@ export default function Menu({
                             >
                               A Consultar
                             </span>
+                          ) : isUnitPricedProduct(product) ? (
+                            <>
+                              <p className="text-xs sm:text-base font-bold" style={{ color: settings.priceColor || settings.primaryColor }}>
+                                A partir de {currencySymbol}{(product.minQuantityPrice || 0).toFixed(2)}
+                              </p>
+                              <span 
+                                className="inline-block text-[9px] sm:text-[10px] font-extrabold px-2 py-0.5 rounded-md mt-1 border"
+                                style={{
+                                  backgroundColor: `${settings.primaryColor}15`,
+                                  borderColor: `${settings.primaryColor}40`,
+                                  color: settings.primaryColor
+                                }}
+                              >
+                                Mínimo: {product.minQuantity} un. • +{currencySymbol}{getExtraUnitPrice(product).toFixed(2)}/un.
+                              </span>
+                            </>
                           ) : product.sizes && product.sizes.length > 0 ? (
                             <>
                               <p className="text-xs sm:text-base font-bold" style={{ color: settings.priceColor || settings.primaryColor }}>
@@ -2061,7 +2080,7 @@ export default function Menu({
                               A Consultar
                             </span>
                           )}
-                          {product.minQuantity && product.minQuantity > 1 && (
+                          {!isUnitPricedProduct(product) && product.minQuantity && product.minQuantity > 1 && (
                             <span 
                               className="inline-block text-[9px] sm:text-[10px] font-extrabold px-2 py-0.5 rounded-md mt-1 border"
                               style={{
@@ -2077,7 +2096,16 @@ export default function Menu({
                       </div>
                       <div className="flex-shrink-0 flex items-center justify-center cart-button-area pl-1 z-10">
                         {(() => {
-                          const requiresCustomization = !!((product.sizes && product.sizes.length > 0) || product.isCustomCake || product.isMeal);
+                          const isUnitPriced = isUnitPricedProduct(product);
+                          const hasComplexCustomization = !!(
+                            (product.sizes && product.sizes.length > 0) ||
+                            product.isCustomCake ||
+                            (product.isMeal && (
+                              (product.ingredients && product.ingredients.split(',').map(i => i.trim()).filter(Boolean).length > 0) ||
+                              (product.allowedSides && product.allowedSides.filter(id => sides.some(s => s.id === id)).length > 0)
+                            ))
+                          );
+                          const requiresCustomization = !!((product.sizes && product.sizes.length > 0) || product.isCustomCake || product.isMeal || isUnitPriced);
                           const totalQty = cart.filter(item => item.productId === product.id).reduce((sum, item) => sum + item.quantity, 0);
 
                           if (requiresCustomization) {
@@ -2103,6 +2131,10 @@ export default function Menu({
                                   <button 
                                     onClick={(e) => {
                                       e.stopPropagation();
+                                      if (isUnitPriced && !hasComplexCustomization) {
+                                        addToCart(product, 1);
+                                        return;
+                                      }
                                       setSelectedProductForDetails(product);
                                       if (product.sizes && product.sizes.length > 0) {
                                         setSelectedSize(product.sizes[0]);
@@ -2386,6 +2418,15 @@ export default function Menu({
                                       <span className="text-[10px] uppercase font-serif font-black tracking-wider px-2.5 py-1 rounded-xl bg-amber-500/10 text-amber-950 border border-amber-500/20">
                                         {settings.language === 'en' ? 'On Request' : 'A Consultar'}
                                       </span>
+                                    ) : (isUnitPricedProduct(product) && !item.selectedSize) ? (
+                                      <div className="flex flex-col">
+                                        <p className="text-xs font-bold" style={{ color: settings.priceColor || '#000000' }}>
+                                          {currencySymbol}{calculateCartItemTotal(item, product).toFixed(2)}
+                                        </p>
+                                        <span className="text-[10px] text-black/55 font-medium">
+                                          Mín. {product.minQuantity} un. • +{currencySymbol}{getExtraUnitPrice(product).toFixed(2)}/un.
+                                        </span>
+                                      </div>
                                     ) : item.selectedSize ? (
                                       <>
                                         {item.selectedSize.oldPrice && item.selectedSize.oldPrice > 0 && (
@@ -3606,6 +3647,54 @@ export default function Menu({
                           </div>
                         )}
                       </div>
+                    ) : isUnitPricedProduct(selectedProductForDetails) ? (
+                      <div className="space-y-3">
+                        <div className="flex flex-col gap-0.5">
+                          <p className="text-2xl font-serif font-black" style={{ color: settings.priceColor || settings.primaryColor || '#865d39' }}>
+                            A partir de {currencySymbol}{(selectedProductForDetails.minQuantityPrice || 0).toFixed(2)}
+                          </p>
+                          <p className="text-xs font-semibold" style={{ color: settings.textColor || '#000000', opacity: 0.75 }}>
+                            Pedido mínimo: <strong>{selectedProductForDetails.minQuantity} unidades</strong> • Unidade extra: <strong>+{currencySymbol}{getExtraUnitPrice(selectedProductForDetails).toFixed(2)}</strong>
+                          </p>
+                        </div>
+
+                        {selectedProductForDetails.quickQuantities && selectedProductForDetails.quickQuantities.length > 0 && (
+                          <div className="space-y-2 pt-1">
+                            <p className="text-[11px] font-bold uppercase tracking-wider" style={{ color: settings.textColor || '#000000', opacity: 0.65 }}>
+                              Atalhos rápidos (ou ajuste de 1 em 1 abaixo):
+                            </p>
+                            <div className="grid grid-cols-2 gap-2">
+                              {selectedProductForDetails.quickQuantities.map((q) => {
+                                const isSelectedQty = customItemQuantity === q;
+                                const quickTotal = calculateUnitPricingTotal(selectedProductForDetails, q);
+                                return (
+                                  <button
+                                    key={q}
+                                    type="button"
+                                    onClick={() => setCustomItemQuantity(q)}
+                                    className={cn(
+                                      "p-2.5 rounded-xl border-2 text-left transition-all cursor-pointer flex items-center justify-between gap-2",
+                                      isSelectedQty ? "bg-white shadow-md scale-[1.01]" : "bg-white/75 border-gray-200/70 hover:bg-white"
+                                    )}
+                                    style={{
+                                      borderColor: isSelectedQty ? (settings.primaryColor || '#865d39') : undefined,
+                                      color: settings.textColor || '#000000'
+                                    }}
+                                  >
+                                    <div className="flex flex-col">
+                                      <span className="text-xs font-extrabold">{q} unidades</span>
+                                      <span className="text-[11px] font-bold" style={{ color: settings.priceColor || settings.primaryColor || '#865d39' }}>
+                                        {currencySymbol}{quickTotal.toFixed(2)}
+                                      </span>
+                                    </div>
+                                    {isSelectedQty && <Check size={14} style={{ color: settings.primaryColor || '#865d39' }} />}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
                     ) : (selectedProductForDetails.isCustomCake || selectedProductForDetails.priceType === 'consult' || (!selectedProductForDetails.price && !selectedProductForDetails.oldPrice && (!selectedProductForDetails.sizes || selectedProductForDetails.sizes.length === 0))) ? (
                       <div className="space-y-1">
                         <span className="text-xl font-bold block font-serif" style={{ color: settings.textColor || '#000000' }}>
@@ -4298,61 +4387,108 @@ export default function Menu({
               {/* Bottom Sticky Action Block */}
               <div className="p-4 pb-6 md:p-6 bg-white/40 border-t border-white/20 flex flex-col gap-4">
                 {(() => {
-                  const hasSizesOpt = !!(selectedProductForDetails.sizes && selectedProductForDetails.sizes.length > 0);
+                  const isUnitPriced = isUnitPricedProduct(selectedProductForDetails);
+                  const hasSizesOpt = !isUnitPriced && !!(selectedProductForDetails.sizes && selectedProductForDetails.sizes.length > 0);
                   const hasExclusionsOpt = !!(selectedProductForDetails.isMeal && selectedProductForDetails.ingredients && selectedProductForDetails.ingredients.split(',').map(i => i.trim()).filter(Boolean).length > 0);
                   const hasSidesOpt = !!(selectedProductForDetails.isMeal && selectedProductForDetails.allowedSides && selectedProductForDetails.allowedSides.filter(id => sides.some(s => s.id === id)).length > 0);
                   const isCustomCakeOpt = !!selectedProductForDetails.isCustomCake;
                   const isCustomSandwichOpt = !!selectedProductForDetails.isCustomSandwich;
                   const requiresCustomization = hasExclusionsOpt || hasSidesOpt || isCustomCakeOpt || isCustomSandwichOpt;
                   
-                  const isSizesOnly = hasSizesOpt && !requiresCustomization;
                   const showGlobalQuantity = !isCustomSandwichOpt && !hasSizesOpt;
 
                   if (!showGlobalQuantity) return null;
 
+                  const minQ = selectedProductForDetails?.minQuantity && selectedProductForDetails.minQuantity > 1 ? selectedProductForDetails.minQuantity : 1;
+                  const extraUnits = Math.max(0, customItemQuantity - minQ);
+                  const extraUnitPrice = isUnitPriced ? getExtraUnitPrice(selectedProductForDetails) : 0;
+
                   return (
-                    <div id="details-modal-qty-container" className="flex items-center justify-between bg-white/50 p-3 rounded-xl border border-white/10">
-                      <span id="details-modal-qty-label" className="text-xs font-bold uppercase tracking-wider" style={{ color: settings.textColor || '#000000' }}>
-                        {settings.language === 'en' ? 'Quantity' : 'Quantidade'}
-                      </span>
-                      <div className="flex items-center gap-2.5">
-                        <button
-                          id="details-modal-qty-dec-btn"
-                          type="button"
-                          onClick={() => {
-                            const minQ = selectedProductForDetails?.minQuantity && selectedProductForDetails.minQuantity > 1 ? selectedProductForDetails.minQuantity : 1;
-                            if (customItemQuantity <= minQ) {
-                              if (minQ > 1) {
-                                toast.info(settings.language === 'en' 
-                                  ? `The minimum order quantity for this item is ${minQ} units.` 
-                                  : `A quantidade mínima para este item é de ${minQ} unidades.`);
+                    <div id="details-modal-qty-container" className="bg-white/60 p-3 rounded-xl border border-white/20 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex flex-col">
+                          <span id="details-modal-qty-label" className="text-xs font-bold uppercase tracking-wider" style={{ color: settings.textColor || '#000000' }}>
+                            Quantidade
+                          </span>
+                          {minQ > 1 && (
+                            <span className="text-[10px] font-semibold opacity-65" style={{ color: settings.textColor || '#000000' }}>
+                              Mínimo: {minQ} un. (ajuste de 1 em 1)
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            id="details-modal-qty-dec-btn"
+                            type="button"
+                            onClick={() => {
+                              if (customItemQuantity <= minQ) {
+                                if (minQ > 1) {
+                                  toast.info(`A quantidade mínima para este item é de ${minQ} unidades.`);
+                                }
+                                return;
                               }
-                              return;
-                            }
-                            setCustomItemQuantity(prev => Math.max(minQ, prev - 1));
-                          }}
-                          className="w-8 h-8 rounded-full bg-white hover:bg-gray-50 flex items-center justify-center shadow-sm cursor-pointer active:scale-95 transition-all text-sm font-bold border border-gray-200"
-                          style={{ color: settings.textColor || '#000000' }}
-                        >
-                          <Minus size={14} />
-                        </button>
-                        <span id="details-modal-qty-value" className="text-sm font-black min-w-[20px] text-center" style={{ color: settings.textColor || '#000000' }}>{customItemQuantity}</span>
-                        <button
-                          id="details-modal-qty-inc-btn"
-                          type="button"
-                          onClick={() => setCustomItemQuantity(prev => prev + 1)}
-                          className="w-8 h-8 rounded-full flex items-center justify-center text-white shadow-md cursor-pointer active:scale-95 transition-all text-sm font-bold"
-                          style={{ backgroundColor: settings.primaryColor || '#865d39' }}
-                        >
-                          <Plus size={14} />
-                        </button>
+                              setCustomItemQuantity(prev => Math.max(minQ, prev - 1));
+                            }}
+                            className="w-8 h-8 rounded-full bg-white hover:bg-gray-50 flex items-center justify-center shadow-sm cursor-pointer active:scale-95 transition-all text-sm font-bold border border-gray-200"
+                            style={{ color: settings.textColor || '#000000' }}
+                          >
+                            <Minus size={14} />
+                          </button>
+                          {isUnitPriced ? (
+                            <input
+                              id="details-modal-qty-value"
+                              type="number"
+                              min={minQ}
+                              step={1}
+                              value={customItemQuantity}
+                              onChange={e => {
+                                const parsed = parseInt(e.target.value, 10);
+                                if (!isNaN(parsed)) {
+                                  setCustomItemQuantity(parsed);
+                                }
+                              }}
+                              onBlur={() => {
+                                if (customItemQuantity < minQ) {
+                                  setCustomItemQuantity(minQ);
+                                  toast.info(`A quantidade mínima para este item é de ${minQ} unidades.`);
+                                }
+                              }}
+                              className="w-14 text-center text-sm font-black bg-white border border-gray-300 rounded-lg py-1 outline-none"
+                              style={{ color: settings.textColor || '#000000' }}
+                            />
+                          ) : (
+                            <span id="details-modal-qty-value" className="text-sm font-black min-w-[24px] text-center" style={{ color: settings.textColor || '#000000' }}>{customItemQuantity}</span>
+                          )}
+                          <button
+                            id="details-modal-qty-inc-btn"
+                            type="button"
+                            onClick={() => setCustomItemQuantity(prev => Math.max(minQ, prev) + 1)}
+                            className="w-8 h-8 rounded-full flex items-center justify-center text-white shadow-md cursor-pointer active:scale-95 transition-all text-sm font-bold"
+                            style={{ backgroundColor: settings.primaryColor || '#865d39' }}
+                          >
+                            <Plus size={14} />
+                          </button>
+                        </div>
                       </div>
+                      {isUnitPriced && (
+                        <div className="text-[11px] font-semibold flex items-center justify-between pt-1.5 border-t border-black/5" style={{ color: settings.textColor || '#000000', opacity: 0.8 }}>
+                          <span>
+                            {extraUnits > 0
+                              ? `${minQ} un. (${currencySymbol}${(selectedProductForDetails.minQuantityPrice || 0).toFixed(2)}) + ${extraUnits} extra${extraUnits > 1 ? 's' : ''} (${currencySymbol}${(extraUnits * extraUnitPrice).toFixed(2)})`
+                              : `${minQ} unidades (pedido mínimo)`}
+                          </span>
+                          <span className="font-black" style={{ color: settings.priceColor || settings.primaryColor || '#865d39' }}>
+                            {currencySymbol}{calculateUnitPricingTotal(selectedProductForDetails, Math.max(minQ, customItemQuantity)).toFixed(2)}
+                          </span>
+                        </div>
+                      )}
                     </div>
                   );
                 })()}
 
                 {(() => {
-                  const hasSizesOpt = !!(selectedProductForDetails.sizes && selectedProductForDetails.sizes.length > 0);
+                  const isUnitPriced = isUnitPricedProduct(selectedProductForDetails);
+                  const hasSizesOpt = !isUnitPriced && !!(selectedProductForDetails.sizes && selectedProductForDetails.sizes.length > 0);
                   const hasExclusionsOpt = !!(selectedProductForDetails.isMeal && selectedProductForDetails.ingredients && selectedProductForDetails.ingredients.split(',').map(i => i.trim()).filter(Boolean).length > 0);
                   const hasSidesOpt = !!(selectedProductForDetails.isMeal && selectedProductForDetails.allowedSides && selectedProductForDetails.allowedSides.filter(id => sides.some(s => s.id === id)).length > 0);
                   const isCustomCakeOpt = !!selectedProductForDetails.isCustomCake;
@@ -4407,7 +4543,7 @@ export default function Menu({
                     (Object.values(sandwichFillingQuantities) as number[]).reduce((sum, q) => sum + q, 0) === 0
                   );
 
-                  const basePrice = (selectedProductForDetails.sizes && selectedProductForDetails.sizes.length > 0 && selectedSize) 
+                  const basePrice = (hasSizesOpt && selectedSize) 
                     ? selectedSize.price 
                     : (selectedProductForDetails.price > 0 ? selectedProductForDetails.price : (selectedProductForDetails.oldPrice || 0));
                   
@@ -4416,7 +4552,14 @@ export default function Menu({
                     return sum + (side ? side.price * (qty as number) : 0);
                   }, 0);
 
-                  const totalPrice = basePrice + sidesPrice;
+                  const minQ = selectedProductForDetails?.minQuantity && selectedProductForDetails.minQuantity > 1 ? selectedProductForDetails.minQuantity : 1;
+                  const totalQty = selectedProductForDetails.isCustomSandwich
+                    ? (Object.values(sandwichFillingQuantities) as number[]).reduce((sum, q) => sum + q, 0)
+                    : Math.max(minQ, customItemQuantity);
+
+                  const finalButtonTotal = isUnitPriced
+                    ? calculateUnitPricingTotal(selectedProductForDetails, totalQty) + sidesPrice * totalQty
+                    : (basePrice + sidesPrice) * totalQty;
 
                   const getButtonLabel = () => {
                     if (isCustomCakeOpt && isCakeIncomplete) {
@@ -4429,10 +4572,6 @@ export default function Menu({
                   };
 
                   const isDisabled = !!isCakeIncomplete || !!isSandwichIncomplete;
-
-                  const totalQty = selectedProductForDetails.isCustomSandwich
-                    ? (Object.values(sandwichFillingQuantities) as number[]).reduce((sum, q) => sum + q, 0)
-                    : customItemQuantity;
 
                   return (
                     <div className="flex gap-3 items-center">
@@ -4448,11 +4587,12 @@ export default function Menu({
                         type="button"
                         disabled={isDisabled}
                         onClick={() => {
+                          const safeQty = Math.max(minQ, customItemQuantity);
                           const requiresFullCustomization = hasSizesOpt || hasExclusionsOpt || hasSidesOpt || isCustomCakeOpt || isCustomSandwichOpt;
                           if (requiresFullCustomization) {
                             addDetailedProductToCart(selectedProductForDetails);
                           } else {
-                            addToCart(selectedProductForDetails, customItemQuantity);
+                            addToCart(selectedProductForDetails, safeQty);
                             setSelectedProductForDetails(null);
                             toast.success('Adicionado com sucesso ao pedido!');
                           }
@@ -4464,9 +4604,9 @@ export default function Menu({
                         style={{ backgroundColor: settings.primaryColor || '#865d39', color: getContrastText(settings.primaryColor || '#865d39') }}
                       >
                         <span>{getButtonLabel()}</span>
-                        {totalPrice > 0 && (
+                        {finalButtonTotal > 0 && (
                           <span className="opacity-80 font-normal">
-                            ({currencySymbol}{(totalPrice * totalQty).toFixed(2)})
+                            ({currencySymbol}{finalButtonTotal.toFixed(2)})
                           </span>
                         )}
                       </button>
@@ -5163,13 +5303,19 @@ export default function Menu({
                         <>
                           <span>{t.addToCart}</span>
                           <span className="text-sm opacity-80 font-normal">
-                            ({currencySymbol} {(
-                              ((selectedProductForCustom.sizes && selectedProductForCustom.sizes.length > 0 && selectedSize ? selectedSize.price : (selectedProductForCustom.price > 0 ? selectedProductForCustom.price : (selectedProductForCustom.oldPrice || 0))) + 
-                              Object.entries(sideQuantities).reduce((sum, [id, qty]) => {
+                            ({currencySymbol} {(() => {
+                              const sidesTotal = Object.entries(sideQuantities).reduce((sum, [id, qty]) => {
                                 const side = sides.find(s => s.id === id);
                                 return sum + (side ? side.price * (qty as number) : 0);
-                              }, 0)) * totalQty
-                            ).toFixed(2)})
+                              }, 0);
+                              if (isUnitPricedProduct(selectedProductForCustom)) {
+                                return (calculateUnitPricingTotal(selectedProductForCustom, totalQty) + sidesTotal * totalQty).toFixed(2);
+                              }
+                              const unitBase = selectedProductForCustom.sizes && selectedProductForCustom.sizes.length > 0 && selectedSize
+                                ? selectedSize.price
+                                : (selectedProductForCustom.price > 0 ? selectedProductForCustom.price : (selectedProductForCustom.oldPrice || 0));
+                              return ((unitBase + sidesTotal) * totalQty).toFixed(2);
+                            })()})
                           </span>
                         </>
                       )}

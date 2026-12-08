@@ -24,6 +24,12 @@ import { SortMenuAdmin } from './SortMenuAdmin';
 import { COUNTRY_OPTIONS, CURRENCY_OPTIONS, formatPhoneByCountry, getCleanWhatsAppPhone, getCurrencySymbol } from '../utils/countryUtils';
 import { sendOrderToWhatsApp } from '../utils/orderUtils';
 import { geocodeAddress } from '../utils/deliveryUtils';
+import {
+  isUnitPricedProduct,
+  getExtraUnitPrice,
+  calculateUnitPricingTotal,
+  parseQuickQuantities
+} from '../utils/productPricing';
 
 const getContrastText = (hexColor?: string): string => {
   if (!hexColor) return '#ffffff';
@@ -183,9 +189,17 @@ export default function Admin({ settings, setSettings, setIsAdmin }: {
       transFat: '',
       fiber: '',
       sodium: ''
-    }
+    },
+    unitPricingEnabled: false,
+    minQuantity: 1,
+    minQuantityPrice: 0,
+    extraUnitPrice: 0,
+    quickQuantities: []
   });
   const [priceInput, setPriceInput] = useState('');
+  const [minQtyPriceInput, setMinQtyPriceInput] = useState('');
+  const [extraUnitPriceInput, setExtraUnitPriceInput] = useState('');
+  const [quickQuantitiesInput, setQuickQuantitiesInput] = useState('');
   const [sizeForm, setSizeForm] = useState({ name: '', price: '', oldPrice: '' });
   const [editingSizeId, setEditingSizeId] = useState<string | null>(null);
 
@@ -862,6 +876,57 @@ export default function Admin({ settings, setSettings, setIsAdmin }: {
     setNewProduct(prev => ({ ...prev, oldPrice: numericValue }));
   };
 
+  const handleMinQtyPriceChange = (value: string) => {
+    const digits = value.replace(/\D/g, '');
+    if (!digits) {
+      setMinQtyPriceInput('');
+      setNewProduct(prev => ({ ...prev, minQuantityPrice: 0 }));
+      return;
+    }
+
+    const numericValue = parseInt(digits) / 100;
+    const formatted = numericValue.toLocaleString('pt-BR', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2
+    });
+
+    setMinQtyPriceInput(formatted);
+    setNewProduct(prev => {
+      const minQ = Math.max(1, prev.minQuantity || 1);
+      const shouldAutoFillExtra = !prev.extraUnitPrice || prev.extraUnitPrice === 0 || (
+        prev.minQuantityPrice && prev.minQuantityPrice > 0 &&
+        Math.abs((prev.extraUnitPrice || 0) - Math.round((prev.minQuantityPrice / minQ) * 100) / 100) < 0.01
+      );
+      const suggestedExtra = Math.round((numericValue / minQ) * 100) / 100;
+      if (shouldAutoFillExtra && suggestedExtra > 0) {
+        setExtraUnitPriceInput(suggestedExtra.toLocaleString('pt-BR', {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2
+        }));
+        return { ...prev, minQuantityPrice: numericValue, extraUnitPrice: suggestedExtra };
+      }
+      return { ...prev, minQuantityPrice: numericValue };
+    });
+  };
+
+  const handleExtraUnitPriceChange = (value: string) => {
+    const digits = value.replace(/\D/g, '');
+    if (!digits) {
+      setExtraUnitPriceInput('');
+      setNewProduct(prev => ({ ...prev, extraUnitPrice: 0 }));
+      return;
+    }
+
+    const numericValue = parseInt(digits) / 100;
+    const formatted = numericValue.toLocaleString('pt-BR', {
+      minimumFractionDigits: 2,
+      maximumFractionDigits: 2
+    });
+
+    setExtraUnitPriceInput(formatted);
+    setNewProduct(prev => ({ ...prev, extraUnitPrice: numericValue }));
+  };
+
   const handleAddSizeOption = () => {
     if (!sizeForm.name) {
       toast.error('Informe ao menos o nome do tamanho.');
@@ -904,12 +969,48 @@ export default function Admin({ settings, setSettings, setIsAdmin }: {
         return;
       }
 
+      let productToSave: Omit<Product, 'id'> = { ...newProduct };
+
+      if (productToSave.unitPricingEnabled) {
+        const minQ = Math.max(1, Number(productToSave.minQuantity) || 1);
+        const minPrice = Number(productToSave.minQuantityPrice) || 0;
+        if (minPrice <= 0) {
+          toast.error('Informe o valor para a quantidade mínima.');
+          return;
+        }
+        const computedExtra = (productToSave.extraUnitPrice && productToSave.extraUnitPrice > 0)
+          ? productToSave.extraUnitPrice
+          : Math.round((minPrice / minQ) * 100) / 100;
+        const parsedQuicks = parseQuickQuantities(quickQuantitiesInput, minQ);
+
+        productToSave = {
+          ...productToSave,
+          unitPricingEnabled: true,
+          minQuantity: minQ,
+          minQuantityPrice: minPrice,
+          extraUnitPrice: computedExtra,
+          quickQuantities: parsedQuicks,
+          hasSizes: false,
+          sizes: [],
+          price: minPrice
+        };
+      } else {
+        productToSave = {
+          ...productToSave,
+          unitPricingEnabled: false,
+          minQuantity: productToSave.minQuantity && productToSave.minQuantity > 1 ? productToSave.minQuantity : 1,
+          minQuantityPrice: 0,
+          extraUnitPrice: 0,
+          quickQuantities: []
+        };
+      }
+
       if (isEditingProduct) {
-        await updateDoc(doc(db, 'produtos', isEditingProduct.id), newProduct);
+        await updateDoc(doc(db, 'produtos', isEditingProduct.id), productToSave);
         setIsEditingProduct(null);
         toast.success('Produto atualizado com sucesso!');
       } else {
-        await addDoc(collection(db, 'produtos'), { ...newProduct, isActive: true });
+        await addDoc(collection(db, 'produtos'), { ...productToSave, isActive: true });
         toast.success('Produto adicionado com sucesso!');
       }
       setNewProduct({ 
@@ -939,10 +1040,18 @@ export default function Admin({ settings, setSettings, setIsAdmin }: {
           transFat: '',
           fiber: '',
           sodium: ''
-        }
+        },
+        unitPricingEnabled: false,
+        minQuantity: 1,
+        minQuantityPrice: 0,
+        extraUnitPrice: 0,
+        quickQuantities: []
       });
       setPriceInput('');
       setOldPriceInput('');
+      setMinQtyPriceInput('');
+      setExtraUnitPriceInput('');
+      setQuickQuantitiesInput('');
       setEditingSizeId(null);
       setSizeForm({ name: '', price: '', oldPrice: '' });
     } catch (err) {
@@ -4633,7 +4742,8 @@ export default function Admin({ settings, setSettings, setIsAdmin }: {
                           setNewProduct({
                             ...newProduct,
                             hasSizes: checked,
-                            sizes: newProduct.sizes || []
+                            sizes: newProduct.sizes || [],
+                            ...(checked ? { unitPricingEnabled: false } : {})
                           });
                         }}
                       />
@@ -4761,6 +4871,132 @@ export default function Admin({ settings, setSettings, setIsAdmin }: {
                       </div>
                     )}
                   </div>
+
+                  {/* Opção 1: Venda por Unidade com Pedido Mínimo (+1 unidade) */}
+                  <div className="flex flex-col gap-3 p-4 bg-white/50 rounded-2xl border border-gray-100">
+                    <label className="flex items-center gap-3 cursor-pointer">
+                      <input 
+                        type="checkbox" 
+                        className="w-5 h-5 rounded border-gray-300"
+                        checked={!!newProduct.unitPricingEnabled}
+                        onChange={e => {
+                          const checked = e.target.checked;
+                          if (checked) {
+                            const defaultMinQ = newProduct.minQuantity && newProduct.minQuantity > 1 ? newProduct.minQuantity : 10;
+                            setNewProduct(prev => ({
+                              ...prev,
+                              unitPricingEnabled: true,
+                              hasSizes: false,
+                              minQuantity: defaultMinQ
+                            }));
+                            if (!quickQuantitiesInput.trim()) {
+                              setQuickQuantitiesInput('10, 20, 50, 100');
+                            }
+                          } else {
+                            setNewProduct(prev => ({
+                              ...prev,
+                              unitPricingEnabled: false
+                            }));
+                          }
+                        }}
+                      />
+                      <div>
+                        <span className="font-bold text-sm text-gray-800 block">Venda por Unidade com Pedido Mínimo (+1 unidade)</span>
+                        <span className="text-[11px] text-gray-600 block">Define uma quantidade mínima com preço fechado e permite ao cliente somar de 1 em 1.</span>
+                      </div>
+                    </label>
+
+                    {newProduct.unitPricingEnabled && (
+                      <div className="space-y-4 pl-2 sm:pl-8 mt-1 text-black">
+                        <div className="bg-white/60 p-4 rounded-xl border border-gray-200 space-y-3">
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                            <div className="space-y-1">
+                              <label className="text-[10px] font-bold uppercase text-gray-700">Qtd. Mínima (un.)</label>
+                              <input 
+                                type="number"
+                                min={1}
+                                step={1}
+                                placeholder="Ex: 10"
+                                className="w-full p-2.5 text-xs rounded-lg border border-gray-300 bg-white text-black font-bold font-sans"
+                                value={newProduct.minQuantity || ''}
+                                onChange={e => {
+                                  const val = Math.max(1, parseInt(e.target.value, 10) || 1);
+                                  setNewProduct(prev => ({ ...prev, minQuantity: val }));
+                                }}
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label className="text-[10px] font-bold uppercase text-gray-700">Valor p/ Qtd. Mínima ({currencySymbol})</label>
+                              <input 
+                                type="text"
+                                placeholder="Ex: 22,00"
+                                className="w-full p-2.5 text-xs rounded-lg border border-gray-300 bg-white text-black font-bold font-sans"
+                                value={minQtyPriceInput}
+                                onChange={e => handleMinQtyPriceChange(e.target.value)}
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label className="text-[10px] font-bold uppercase text-gray-700">Valor Unidade Extra ({currencySymbol})</label>
+                              <input 
+                                type="text"
+                                placeholder="Ex: 2,20"
+                                className="w-full p-2.5 text-xs rounded-lg border border-gray-300 bg-white text-black font-bold font-sans"
+                                value={extraUnitPriceInput}
+                                onChange={e => handleExtraUnitPriceChange(e.target.value)}
+                              />
+                            </div>
+                          </div>
+
+                          <div className="space-y-1">
+                            <label className="text-[10px] font-bold uppercase text-gray-700">
+                              Atalhos Rápidos de Quantidade <span className="font-normal normal-case text-gray-500">(opcional, separados por vírgula)</span>
+                            </label>
+                            <input 
+                              type="text"
+                              placeholder="Ex: 10, 20, 50, 100"
+                              className="w-full p-2.5 text-xs rounded-lg border border-gray-300 bg-white text-black font-sans"
+                              value={quickQuantitiesInput}
+                              onChange={e => {
+                                setQuickQuantitiesInput(e.target.value);
+                                setNewProduct(prev => ({
+                                  ...prev,
+                                  quickQuantities: parseQuickQuantities(e.target.value, prev.minQuantity || 1)
+                                }));
+                              }}
+                            />
+                            <p className="text-[10px] text-gray-600 leading-snug">
+                              Mostra botões rápidos no cardápio (ex: 10, 20, 50, 100 un.), mas o cliente também poderá escolher qualquer quantidade acima do mínimo (ex: 13 un.) somando de 1 em 1.
+                            </p>
+                          </div>
+
+                          {(newProduct.minQuantityPrice || 0) > 0 && (
+                            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-950 space-y-1">
+                              <span className="font-bold uppercase text-[10px] tracking-wider block text-amber-900">
+                                Prévia do Cálculo para o Cliente:
+                              </span>
+                              {(() => {
+                                const minQ = Math.max(1, newProduct.minQuantity || 1);
+                                const sampleProd = {
+                                  ...newProduct,
+                                  id: 'preview',
+                                  minQuantity: minQ
+                                } as Product;
+                                const sampleExtra = minQ + 3;
+                                const sampleDouble = minQ * 2;
+                                return (
+                                  <div className="flex flex-wrap gap-x-3 gap-y-1 font-medium">
+                                    <span>• <strong>{minQ} un.:</strong> {currencySymbol} {calculateUnitPricingTotal(sampleProd, minQ).toFixed(2).replace('.', ',')}</span>
+                                    <span>• <strong>{sampleExtra} un.:</strong> {currencySymbol} {calculateUnitPricingTotal(sampleProd, sampleExtra).toFixed(2).replace('.', ',')}</span>
+                                    <span>• <strong>{sampleDouble} un.:</strong> {currencySymbol} {calculateUnitPricingTotal(sampleProd, sampleDouble).toFixed(2).replace('.', ',')}</span>
+                                  </div>
+                                );
+                              })()}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
               <div className="flex flex-col sm:flex-row gap-3">
@@ -4793,10 +5029,18 @@ export default function Admin({ settings, setSettings, setIsAdmin }: {
                           transFat: '',
                           fiber: '',
                           sodium: ''
-                        }
+                        },
+                        unitPricingEnabled: false,
+                        minQuantity: 1,
+                        minQuantityPrice: 0,
+                        extraUnitPrice: 0,
+                        quickQuantities: []
                       });
                       setPriceInput('');
                       setOldPriceInput('');
+                      setMinQtyPriceInput('');
+                      setExtraUnitPriceInput('');
+                      setQuickQuantitiesInput('');
                       setEditingSizeId(null);
                       setSizeForm({ name: '', price: '', oldPrice: '' });
                     }}
@@ -4883,12 +5127,20 @@ export default function Admin({ settings, setSettings, setIsAdmin }: {
                                 transFat: '',
                                 fiber: '',
                                 sodium: ''
-                              }
+                              },
+                              unitPricingEnabled: product.unitPricingEnabled || false,
+                              minQuantity: product.minQuantity || 1,
+                              minQuantityPrice: product.minQuantityPrice || 0,
+                              extraUnitPrice: product.extraUnitPrice || 0,
+                              quickQuantities: product.quickQuantities || []
                             });
                             setPriceInput(product.price.toLocaleString('pt-BR', { minimumFractionDigits: 2 }));
                             setEditingSizeId(null);
                             setSizeForm({ name: '', price: '', oldPrice: '' });
                             setOldPriceInput(product.oldPrice ? product.oldPrice.toLocaleString('pt-BR', { minimumFractionDigits: 2 }) : '');
+                            setMinQtyPriceInput(product.minQuantityPrice ? product.minQuantityPrice.toLocaleString('pt-BR', { minimumFractionDigits: 2 }) : '');
+                            setExtraUnitPriceInput(product.extraUnitPrice ? product.extraUnitPrice.toLocaleString('pt-BR', { minimumFractionDigits: 2 }) : '');
+                            setQuickQuantitiesInput((product.quickQuantities || []).join(', '));
                             scrollToTop();
                           }}
                           className="p-2 bg-white/90 backdrop-blur-sm rounded-full shadow-sm text-blue-600"
@@ -4904,10 +5156,20 @@ export default function Admin({ settings, setSettings, setIsAdmin }: {
                       </div>
                     </div>
                     <div className="p-5 flex-grow flex flex-col gap-2">
-                      <div className="flex justify-between items-start">
+                      <div className="flex justify-between items-start gap-2">
                         <h4 className="font-serif font-bold text-lg">{product.title}</h4>
-                        <div className="flex flex-col items-end">
-                          {product.sizes && product.sizes.length > 0 ? (
+                        <div className="flex flex-col items-end shrink-0">
+                          {isUnitPricedProduct(product) ? (
+                            <>
+                              <span className="text-[10px] font-bold uppercase opacity-50">Mín. {product.minQuantity} un.</span>
+                              <span className="font-bold text-blue-600">
+                                A partir de: {currencySymbol} {(product.minQuantityPrice || 0).toFixed(2).replace('.', ',')}
+                              </span>
+                              <span className="text-[10px] font-semibold opacity-60">
+                                +{currencySymbol} {getExtraUnitPrice(product).toFixed(2).replace('.', ',')}/un.
+                              </span>
+                            </>
+                          ) : product.sizes && product.sizes.length > 0 ? (
                             <>
                               <span className="text-[10px] font-bold uppercase opacity-40">Tamanhos múltiplos</span>
                               <span className="font-bold text-blue-600">
@@ -4930,7 +5192,23 @@ export default function Admin({ settings, setSettings, setIsAdmin }: {
                       </div>
                       <p className="text-sm opacity-60 line-clamp-2">{product.description}</p>
                       
-                      {product.sizes && product.sizes.length > 0 && (
+                      {isUnitPricedProduct(product) && (
+                        <div className="bg-black/5 p-2 rounded-xl text-[11px] space-y-1 mt-2">
+                          <span className="font-bold opacity-60">Opções rápidas (ou soma 1 a 1):</span>
+                          <div className="flex flex-wrap gap-1.5">
+                            {(product.quickQuantities && product.quickQuantities.length > 0
+                              ? product.quickQuantities
+                              : [product.minQuantity || 1]
+                            ).map((q, idx) => (
+                              <span key={idx} className="bg-white/70 px-2 py-0.5 rounded border border-black/5 font-medium text-black">
+                                {q} unidades ({currencySymbol} {calculateUnitPricingTotal(product, q).toFixed(2).replace('.', ',')})
+                              </span>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+
+                      {!isUnitPricedProduct(product) && product.sizes && product.sizes.length > 0 && (
                         <div className="bg-black/5 p-2 rounded-xl text-[11px] space-y-1 mt-2">
                           <span className="font-bold opacity-60">Tamanhos:</span>
                           <div className="flex flex-wrap gap-1.5">
@@ -4947,13 +5225,18 @@ export default function Admin({ settings, setSettings, setIsAdmin }: {
                         <span className="text-[10px] font-bold uppercase tracking-wider opacity-40">
                           {categories.find(c => c.id === product.categoryId)?.title || 'Sem categoria'}
                         </span>
-                        <div className="flex gap-1.5">
+                        <div className="flex flex-wrap gap-1.5 justify-end">
                           {product.isMeal && (
                             <span className="px-2 py-1 bg-green-50 text-green-600 text-[10px] font-bold rounded-full uppercase">
                               Opções de Personalização
                             </span>
                           )}
-                          {product.sizes && product.sizes.length > 0 && (
+                          {isUnitPricedProduct(product) && (
+                            <span className="px-2 py-1 bg-amber-50 text-amber-800 text-[10px] font-bold rounded-full uppercase">
+                              Mín. {product.minQuantity} un. (+1 em 1)
+                            </span>
+                          )}
+                          {!isUnitPricedProduct(product) && product.sizes && product.sizes.length > 0 && (
                             <span className="px-2 py-1 bg-blue-50 text-blue-600 text-[10px] font-bold rounded-full uppercase">
                               Múltiplos Tamanhos
                             </span>
